@@ -1,0 +1,74 @@
+# ${DOMAIN_NAME} est substitué au démarrage par l'entrypoint standard de
+# l'image nginx officielle (fichiers *.template dans /etc/nginx/templates/).
+# En local, DOMAIN_NAME vaut "localhost" (voir docker-compose.yml) ; en
+# production, positionner DOMAIN_NAME au vrai nom de domaine réservé chez OVH.
+
+server {
+    listen 80;
+    server_name ${DOMAIN_NAME};
+
+    # Challenge HTTP-01 Let's Encrypt
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name ${DOMAIN_NAME};
+    root /var/www/html/public;
+    index index.php;
+
+    ssl_certificate     /etc/letsencrypt/live/${DOMAIN_NAME}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN_NAME}/privkey.pem;
+
+    client_max_body_size 0; # les gros fichiers vidéo passent par tusd, pas par ici
+
+    # Images servies directement par nginx depuis le volume partagé (lecture seule)
+    location /images/ {
+        alias /var/www/html/storage/images/;
+        try_files $uri =404;
+    }
+
+    # Upload résumable : proxy vers tusd
+    location /files/ {
+        proxy_pass http://tusd:8080/files/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+    }
+
+    location / {
+        try_files $uri /index.php$is_args$args;
+    }
+
+    location ~ \.php$ {
+        fastcgi_pass php-fpm:9000;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        include fastcgi_params;
+    }
+
+    location ~ /\. {
+        deny all;
+    }
+}
+
+# Webhook tusd — port interne, jamais publié vers l'hôte (voir "expose" dans
+# docker-compose.yml). Ne pas router ce trafic via le vhost public 80/443 :
+# tusd n'a pas de mécanisme de signature pour ses hooks HTTP, donc c'est
+# l'isolation réseau qui garantit que seul tusd peut appeler ce point d'entrée.
+server {
+    listen 8081;
+    server_name _;
+
+    location / {
+        fastcgi_pass php-fpm:9000;
+        fastcgi_param SCRIPT_FILENAME /var/www/html/public/index.php;
+        include fastcgi_params;
+    }
+}

@@ -1,0 +1,184 @@
+# La Kompagnie — outil interne
+# Style Inception : un conteneur = un rôle, pas d'image "latest",
+# volumes persistants, réseau interne dédié. Seul nginx publie un port.
+
+networks:
+  interne:
+    driver: bridge
+
+volumes:
+  mariadb_data:
+  images_data:
+  tusd_buffer:
+  letsencrypt_certs:
+  letsencrypt_webroot:
+
+secrets:
+  db_root_password:
+    file: ./secrets/db_root_password.txt
+  db_password:
+    file: ./secrets/db_password.txt
+  brevo_api_key:
+    file: ./secrets/brevo_api_key.txt
+  storage_vm_ssh_key:
+    file: ./secrets/storage_vm_ssh_key
+  db_backup_passphrase:
+    file: ./secrets/db_backup_passphrase.txt
+
+services:
+
+  nginx:
+    build: ./srcs/nginx
+    image: lk-nginx:1.27-alpine
+    depends_on:
+      - php-fpm
+      - tusd
+    ports:
+      - "443:443"
+      - "80:80" # requis uniquement pour le challenge HTTP-01 de Let's Encrypt
+    expose:
+      - "8081" # webhook tusd — jamais publié vers l'hôte, accessible seulement depuis le réseau "interne"
+    environment:
+      # En production : le vrai nom de domaine réservé chez OVH.
+      # En local (pas de domaine, pas de certbot) : "localhost" déclenche
+      # la génération d'un certificat auto-signé (voir srcs/nginx/docker-entrypoint.d/).
+      DOMAIN_NAME: localhost
+    volumes:
+      - images_data:/var/www/html/storage/images:ro
+      # Pas en lecture seule : en local, nginx génère lui-même un certificat
+      # auto-signé ici quand certbot n'a rien fourni (voir docker-entrypoint.d/).
+      - letsencrypt_certs:/etc/letsencrypt
+      - letsencrypt_webroot:/var/www/certbot:ro
+    networks:
+      - interne
+    restart: unless-stopped
+
+  php-fpm:
+    build: ./srcs/php-fpm
+    image: lk-php-fpm:8.3-alpine
+    volumes:
+      - ./app:/var/www/html
+      - images_data:/var/www/html/storage/images
+    secrets:
+      - db_password
+      - brevo_api_key
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: outil_interne
+      DB_USER: outil_interne
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      BREVO_API_KEY_FILE: /run/secrets/brevo_api_key
+      # Expéditeur des emails envoyés via Brevo — doit être une adresse
+      # vérifiée dans Brevo (authentification de domaine ou expéditeur
+      # unique), sinon l'envoi échouera (le message reste enregistré quand
+      # même, voir email_envoye dans la table `messages`).
+      BREVO_SENDER_EMAIL: noreply@votredomaine.fr
+      BREVO_SENDER_NOM: La Kompagnie
+    depends_on:
+      - mariadb
+    networks:
+      - interne
+    restart: unless-stopped
+
+  mariadb:
+    build:
+      context: .
+      dockerfile: srcs/mariadb/Dockerfile
+    image: lk-mariadb:11.4
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    secrets:
+      - db_root_password
+      - db_password
+    environment:
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+      MARIADB_DATABASE: outil_interne
+      MARIADB_USER: outil_interne
+      MARIADB_PASSWORD_FILE: /run/secrets/db_password
+    networks:
+      - interne
+    restart: unless-stopped
+
+  tusd:
+    build: ./srcs/tusd
+    image: lk-tusd:v2.10.0
+    command:
+      - "-behind-proxy"
+      - "-upload-dir=/data"
+      - "-hooks-http=http://nginx:8081/api/webhooks/tusd"
+      - "-hooks-enabled-events=pre-create,post-finish"
+      - "-hooks-http-forward-headers=Authorization"
+    volumes:
+      - tusd_buffer:/data
+    # Pas de depends_on sur nginx : ça créerait un cycle (nginx dépend déjà de
+    # tusd pour /files/). Les hooks HTTP ne sont appelés qu'au moment réel
+    # d'un upload, bien après le démarrage des deux conteneurs.
+    networks:
+      - interne
+    restart: unless-stopped
+
+  jobs:
+    build: ./srcs/jobs
+    image: lk-jobs:1.0
+    volumes:
+      - tusd_buffer:/data
+    secrets:
+      - db_password
+      - storage_vm_ssh_key
+      - db_backup_passphrase
+    environment:
+      DB_HOST: mariadb
+      DB_NAME: outil_interne
+      DB_USER: outil_interne
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      DB_BACKUP_PASSPHRASE_FILE: /run/secrets/db_backup_passphrase
+      STORAGE_VM_HOST: storage.lakompagnie.internal # à remplacer par l'IP/hostname réel de la VM
+      STORAGE_VM_USER: transfert-app
+      STORAGE_VM_SSH_KEY_FILE: /run/secrets/storage_vm_ssh_key
+    depends_on:
+      - mariadb
+    networks:
+      - interne
+    restart: unless-stopped
+    labels:
+      ofelia.enabled: "true"
+      ofelia.job-exec.transfer-videos.schedule: "@every 5m"
+      ofelia.job-exec.transfer-videos.command: "/scripts/transfer-videos.sh"
+      ofelia.job-exec.transfer-videos.no-overlap: "true"
+      ofelia.job-exec.purge-buffer.schedule: "@daily"
+      ofelia.job-exec.purge-buffer.command: "/scripts/purge-buffer.sh"
+      ofelia.job-exec.backup-db.schedule: "@daily"
+      ofelia.job-exec.backup-db.command: "/scripts/backup-db.sh"
+      ofelia.job-exec.backup-db.no-overlap: "true"
+
+  certbot:
+    build: ./srcs/certbot
+    image: lk-certbot:v2.11.0
+    volumes:
+      - letsencrypt_certs:/etc/letsencrypt
+      - letsencrypt_webroot:/var/www/certbot
+    networks:
+      - interne
+    restart: unless-stopped
+    labels:
+      ofelia.enabled: "true"
+      ofelia.job-exec.renew-cert.schedule: "@every 12h"
+      ofelia.job-exec.renew-cert.command: "certbot renew --webroot -w /var/www/certbot --quiet"
+
+  ofelia:
+    image: mcuadros/ofelia:0.3.22
+    command: daemon --docker
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - interne
+    depends_on:
+      - mariadb
+      - jobs
+      - certbot
+    restart: unless-stopped
+
+# Émission initiale du certificat (une seule fois, avant le premier démarrage
+# en HTTPS, nginx doit temporairement écouter en HTTP seul) :
+#   docker compose run --rm certbot certonly --webroot -w /var/www/certbot \
+#     -d votredomaine.fr --email vous@votredomaine.fr --agree-tos --no-eff-email
